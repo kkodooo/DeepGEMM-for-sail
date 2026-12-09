@@ -3,6 +3,8 @@
 #include <cutlass/array.h>
 #include <hggc_fp8.h>
 #include <deep_gemm/cute_free/arch/ppu_common.cuh>
+#include <deep_gemm/cute_free/epilogue/epilogue_traits.cuh>
+#include <type_traits>
 #include <cute/arch/mma_ppu0015.hpp>
 #include <deep_gemm/impls/dense_fused_args.hpp>
 
@@ -85,15 +87,26 @@ __device__ float scale_at(Scales s, int row, int k) {
     return e == 255 ? __uint_as_float(0x7fc00000u) : __uint_as_float(e << 23);
 }
 
-// One MMA operand register holds four consecutive E4M3 elements.
+// Returns the four E2M1 nibbles in `packed` as four E4M3 bytes in the same
+// element order.
+__device__ __forceinline__ uint32_t unpack_e2m1(uint16_t packed) {
+    // Magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6 as exact E4M3 bytes.
+    // One permute looks up four magnitudes; the other extracts four signs.
+    const uint32_t magnitude = __byte_perm(0x3c383000u, 0x4c484440u, packed & 0x7777u);
+    const uint32_t sign = __byte_perm(0, 0x80808080u, (packed >> 1) & 0x4444u);
+    return magnitude | sign;
+}
+
+// One MMA operand register holds four consecutive E4M3 elements. Every E2M1
+// value has an exact E4M3 encoding, so mixed and packed inputs share the MMA.
 // Returns an MMA register holding four E4M3 values from logical column `k` of
 // `row` in `data`. `pitch` is the byte stride between rows and `rows` is their
 // count. Rows beyond the input contribute zero; FP4 values are decoded on load.
 template <bool FP4>
 __device__ uint32_t operand(const uint8_t* data, int64_t pitch, int row, int rows, int k) {
-    static_assert(!FP4);
     if (row >= rows) return 0;
-    const auto ptr = data + row * pitch + k;
+    const auto ptr = data + row * pitch + (FP4 ? k / 2 : k);
+    if constexpr (FP4) return unpack_e2m1(uint16_t(ptr[0]) | (uint16_t(ptr[1]) << 8));
     return uint32_t(ptr[0]) | uint32_t(ptr[1]) << 8 | uint32_t(ptr[2]) << 16 | uint32_t(ptr[3]) << 24;
 }
 
@@ -155,29 +168,46 @@ __device__ __forceinline__ float exponent_scale(uint32_t word, int byte) {
     return __uint_as_float(e == 0 ? 0x00400000u : e == 255 ? 0x7fc00000u : e << 23);
 }
 
+// Adds a scaled K64 FP4 product to the eight FP32 values in `accum`.
+// a0..a3 and b0..b3 hold the operand fragments. The scale words contain the
+// UE8M0 codes for each K32 group in the order expected by the MMA instruction.
+__device__ __forceinline__ void accumulate_fp4_fragment(
+    float (&accum)[8], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3, uint32_t a_scales, uint32_t b_scales) {
+    float v[8];
+    cute::PPU0015_16x16x64_F32F4F4F32_TN::fma(
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        a0, a1, a2, a3, b0, b1, b2, b3, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f,
+        a_scales, b_scales, 0u, 0u);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        accum[i] += v[i];
+}
+
 // Loads four elements at logical column `k` from a row starting at `ptr`. The
 // fragment address must be two-byte aligned for packed FP4 or four-byte aligned
 // for FP8. Returns four E4M3 bytes in one MMA register.
 template <bool FP4>
 __device__ __forceinline__ uint32_t aligned_fragment(const uint8_t* ptr, int k) {
-    static_assert(!FP4);
+    if constexpr (FP4) return unpack_e2m1(*reinterpret_cast<const uint16_t*>(ptr + k / 2));
     return *reinterpret_cast<const uint32_t*>(ptr + k);
 }
 
 // Guarantee each nonzero scaled operand is at least 2^-63 and below
 // 2^floor((127-ceil(log2(K)))/2). Any K-term dot then has normal FP32
-// products and an absolute sum below 2^127. E4M3 values span 2^-9 through 448.
+// products and an absolute sum below 2^127. E2M1 ranges from 2^-1 to
+// 6 (<2^3), E4M3 from 2^-9 to 448 (<2^9). Both operands can use this
+// per-format bound independently, including in a mixed-precision dot.
 template <bool FP4>
 struct SafeScaleRange {
-    static_assert(!FP4);
-    static constexpr uint32_t min_code = 73;
+    static constexpr uint32_t min_code = FP4 ? 65 : 73;
     uint32_t span;
 
     // Computes the permitted UE8M0 code interval for a dot product of `k`
     // elements in this operand format.
     __device__ explicit SafeScaleRange(int k) {
         const int ceil_log2_k = 32 - __clz(static_cast<uint32_t>(k - 1));
-        const int max_exponent = (127 - ceil_log2_k) / 2 - 9;
+        const int max_exponent = (127 - ceil_log2_k) / 2 - (FP4 ? 3 : 9);
         span = 127 + max_exponent - min_code;
     }
     // Returns whether UE8M0 exponent `code` falls within this operand's safe
@@ -219,8 +249,16 @@ __device__ void expand_scaled_operand(OperandArgs p, int block) {
             unsafe |= !range.contains(exponent);
             factor = __uint_as_float(exponent << 23);
         }
-        const auto x = *reinterpret_cast<const uint2*>(src + physical_k);
-        const uint32_t words[2] = {x.x, x.y};
+        uint32_t words[2];
+        if constexpr (FP4) {
+            const auto x = *reinterpret_cast<const uint32_t*>(src + physical_k / 2);
+            words[0] = unpack_e2m1(uint16_t(x));
+            words[1] = unpack_e2m1(uint16_t(x >> 16));
+        } else {
+            const auto x = *reinterpret_cast<const uint2*>(src + physical_k);
+            words[0] = x.x;
+            words[1] = x.y;
+        }
         BVec result;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -244,6 +282,33 @@ __device__ void prepare_operands(PrepareArgs p) {
     const int block = int(blockIdx.x);
     if (block < p.blocks_a) expand_scaled_operand<A4, Segmented, General>(p.a, block);
     else expand_scaled_operand<B4, false, General>(p.b, block - p.blocks_a);
+}
+
+// Writes this lane's eight FP32 accumulators per 16-row tile to the output in p.
+// Row and col locate the first result. A row bias shares four column values
+// across the rows and tiles. A full addend uses its row stride.
+template <typename Out, bool RowBias, int Tiles = 1>
+__device__ __forceinline__ void store_tiles(const BlockArgs& p, int row, int col, const float (*accum)[8]) {
+    const auto* c = static_cast<const Out*>(p.addend);
+    float bias[4];
+    if constexpr (RowBias) {
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) bias[q] = float(c[col + (q / 2) * 8 + q % 2]);
+    }
+    #pragma unroll
+    for (int t = 0; t < Tiles; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int m = row + t * 16 + (r / 2 % 2) * 8, q = (r / 4) * 2 + r % 2;
+            const int n = col + (q / 2) * 8 + q % 2;
+            if (m < p.m) {
+                float sum = accum[t][r];
+                if constexpr (RowBias) sum += bias[q];
+                else if (c) sum += float(c[m * p.pitch_c + n]);
+                static_cast<Out*>(p.out)[m * p.pitch_d + n] = Out(sum);
+            }
+        }
+    }
 }
 
 // Writes a scaled output tile for the packed per-row K32 scales in `p.sa` and
@@ -299,28 +364,11 @@ __device__ void packed_gemm(BlockArgs p) {
             accum[r] = (partial[0][r][lane] + partial[1][r][lane]) +
                        (partial[2][r][lane] + partial[3][r][lane]);
     }
-    // A row bias is shared by both output rows held by this lane. Fetch its
-    // four distinct columns before the first store, then reuse the registers.
-    // The no-bias and full-C variants retain their original epilogues.
-    float row_bias[4];
-    if constexpr (RowBias) {
-        #pragma unroll
-        for (int q = 0; q < 4; ++q)
-            row_bias[q] = float(static_cast<const Out*>(p.addend)[col + (q / 2) * 8 + q % 2]);
-    }
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int m = row + (r / 2 % 2) * 8, n = col + (r / 4) * 8 + r % 2;
-        if (m < p.m) {
-            float sum = accum[r];
-            if constexpr (RowBias) sum += row_bias[(r / 4) * 2 + r % 2];
-            else if (p.addend) sum += float(static_cast<const Out*>(p.addend)[m * p.pitch_c + n]);
-            static_cast<Out*>(p.out)[m * p.pitch_d + n] = Out(sum);
-        }
-    }
+    store_tiles<Out, RowBias>(p, row, col, &accum);
 }
 
-// Mirror the PPU0015 byte-copy atom in linear mode with byte pitch.
+// Mirror the PPU0015 byte-copy atom's linear mode. Packed FP4 occupies
+// half the byte width of FP8. Global pitch is expressed in bytes.
 // Issues an asynchronous copy from `base` to shared-memory panel `dst`. The
 // source has `rows` rows of `ld` bytes each. The tile starts at row `row` and
 // byte column `col` and covers `Rows` rows of `Width` bytes each. The caller
@@ -339,9 +387,9 @@ __device__ __forceinline__ void panel_to_tsm(uint8_t* dst, const uint8_t* base, 
 // Computes 64 output columns for up to `Reuse` consecutive 16-row tiles. Reads
 // quantized A and B and packed K32 scales from `p`, adds its optional addend,
 // and writes the output using its row stride.
-template<bool Segmented, bool A4, bool B4, typename Out, int Reuse, bool PostMmaCopy>
+template<bool Segmented, bool A4, bool B4, typename Out, int Reuse, bool PostMmaCopy, bool RowBias = false>
 __device__ void aiu_narrow_gemm(BlockArgs p) {
-    static_assert(!PostMmaCopy || Reuse == 1);
+    static_assert(!PostMmaCopy || (Reuse == 1 && !(A4 && B4)));
     constexpr int ak = A4 ? 64 : 128, bk = B4 ? 64 : 128;
     __shared__ __align__(128) uint8_t a[2][16 * Reuse][ak], b[2][64][bk];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, m0 = blockIdx.y * 16 * Reuse, n0 = blockIdx.x * 64;
@@ -354,6 +402,7 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
         if (warp == 1) panel_to_tsm<64, bk>(&b[g % 2][0][0], p.b, p.n, p.pitch_b, n0, g * bk);
         asm volatile("ppu.cp.async.commit_group;" ::: "memory");
     };
+    const SafeScaleRange<true> safe_range(p.k);
     float acc[Reuse][8] = {};
     issue(0);
     for(int g = 0;g < p.k / 128;++g) {
@@ -364,9 +413,85 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
         if constexpr (!PostMmaCopy) {
             if(g + 1 < p.k / 128) issue(g + 1);
         }
+        const auto& ar = a[g % 2]; const auto& br = b[g % 2];
+        if constexpr (A4 && B4) {
+            const int rB = warp * 16 + i;
+            const uint32_t sb0 = scale_word(p.sb, n0 + rB, g), sb1 = scale_word(p.sb, n0 + rB + 8, g);
+            // Match the established FP4 safe range. Outside it, compute the
+            // K32 fragments with FP8 decode so overflow, underflow and UE8M0
+            // exceptional codes have the same behavior as the original kernel.
+            uint32_t a_scales0[Reuse], a_scales1[Reuse];
+            #pragma unroll
+            for (int t = 0; t < Reuse; ++t) {
+                a_scales0[t] = scale_word(p.sa, min(m0 + 16 * t + i, p.m - 1), g);
+                a_scales1[t] = scale_word(p.sa, min(m0 + 16 * t + i + 8, p.m - 1), g);
+            }
+            bool unsafe = false;
+            #pragma unroll
+            for (int code = 0; code < 4; ++code) {
+                unsafe |= !safe_range.contains((sb0 >> (8 * code)) & 255u) ||
+                          !safe_range.contains((sb1 >> (8 * code)) & 255u);
+            }
+            #pragma unroll
+            for (int t = 0; t < Reuse; ++t) {
+                const uint32_t sa0 = a_scales0[t];
+                const uint32_t sa1 = a_scales1[t];
+                #pragma unroll
+                for (int code = 0; code < 4; ++code) {
+                    unsafe |= !safe_range.contains((sa0 >> (8 * code)) & 255u) ||
+                              !safe_range.contains((sa1 >> (8 * code)) & 255u);
+                }
+            }
+            if (__any_sync(0xffffffffu, unsafe)) {
+                const uint32_t bs[4] = {scale_word(p.sb, n0 + j, g), scale_word(p.sb, n0 + j + 1, g),
+                                      scale_word(p.sb, n0 + j + 8, g), scale_word(p.sb, n0 + j + 9, g)};
+                #pragma unroll
+                for (int part = 0; part < 4; ++part) {
+                    const int k = part * 32 + 4 * (lane % 4);
+                    #pragma unroll
+                    for (int t = 0; t < Reuse; ++t) {
+                        const uint32_t as0 = a_scales0[t];
+                        const uint32_t as1 = a_scales1[t];
+                        float v[8];
+                        cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                            aligned_fragment<true>(ar[16 * t + i], k), aligned_fragment<true>(ar[16 * t + i + 8], k),
+                            aligned_fragment<true>(ar[16 * t + i], k + 16), aligned_fragment<true>(ar[16 * t + i + 8], k + 16),
+                            aligned_fragment<true>(br[rB], k), aligned_fragment<true>(br[rB], k + 16),
+                            aligned_fragment<true>(br[rB + 8], k), aligned_fragment<true>(br[rB + 8], k + 16),
+                            0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            acc[t][r] += (v[r] * exponent_scale((r / 2 % 2) ? as1 : as0, part)) *
+                                       exponent_scale(bs[(r / 4) * 2 + r % 2], part);
+                    }
+                }
+                continue;
+            }
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int byte = half * 32 + 4 * (lane % 4);
+                const uint32_t bs = ((sb0 >> (16 * half)) & 0xffffu) | ((sb1 >> (16 * half)) << 16);
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(br[rB] + byte);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(br[rB] + byte + 16);
+                const uint32_t b2 = *reinterpret_cast<const uint32_t*>(br[rB + 8] + byte);
+                const uint32_t b3 = *reinterpret_cast<const uint32_t*>(br[rB + 8] + byte + 16);
+                #pragma unroll
+                for (int t = 0; t < Reuse; ++t) {
+                    const uint32_t sa0 = a_scales0[t];
+                    const uint32_t sa1 = a_scales1[t];
+                    const uint32_t as = ((sa0 >> (16 * half)) & 0xffffu) | ((sa1 >> (16 * half)) << 16);
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i] + byte);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i + 8] + byte);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i] + byte + 16);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i + 8] + byte + 16);
+                    accumulate_fp4_fragment(acc[t], a0, a1, a2, a3, b0, b1, b2, b3, as, bs);
+                }
+            }
+            continue;
+        }
         const uint32_t bs[4] = {scale_word(p.sb, n0 + j, g), scale_word(p.sb, n0 + j + 1, g),
                               scale_word(p.sb, n0 + j + 8, g), scale_word(p.sb, n0 + j + 9, g)};
-        const auto& ar = a[g % 2]; const auto& br = b[g % 2];
         #pragma unroll
         for(int part = 0;part < 4;++part) {
             const int k = part * 32 + 4 * (lane % 4), rB = 16 * warp + i;
@@ -391,17 +516,346 @@ __device__ void aiu_narrow_gemm(BlockArgs p) {
             }
         }
     }
-    #pragma unroll
-    for(int t = 0;t < Reuse;++t) {
+    store_tiles<Out, RowBias, Reuse>(p, m0 + i, n0 + j, acc);
+}
+
+// Codes 96–159 keep each intermediate scaled E4M3-by-E2M1 K32 dot
+// and the sum of such dots in the normal FP32 range.
+__device__ __forceinline__ bool mixed_split_k_scales_are_safe(uint32_t word) {
+    const uint32_t adjacent = word ^ (word << 1);
+    constexpr uint32_t kHighestBitInEachByte = 0x80808080u;
+    constexpr uint32_t kSecondBitInEachByte = 0x40404040u;
+    return (adjacent & kHighestBitInEachByte) == kHighestBitInEachByte &&
+           (adjacent & kSecondBitInEachByte) == 0;
+}
+
+// The caller admits row-contiguous packed scale words with pair alignment.
+__device__ __forceinline__ void mixed_split_k_column_scales(Scales scales, int col, int group,
+                                                           uint32_t (&words)[4]) {
+    constexpr int kHalfWarpColumns = 8;
+    const auto* ptr = static_cast<const uint32_t*>(scales.data) + int64_t(group) * scales.k_stride + col;
+    const auto lo = *reinterpret_cast<const uint2*>(ptr);
+    const auto hi = *reinterpret_cast<const uint2*>(ptr + kHalfWarpColumns);
+    words[0] = lo.x;
+    words[1] = lo.y;
+    words[2] = hi.x;
+    words[3] = hi.y;
+}
+
+// The mixed Split-K epilogue writes adjacent BF16 columns together.
+template <int Tiles>
+__device__ __forceinline__ void store_mixed_split_k_bias(const BlockArgs& p, int row, int col, const float (*accum)[8]) {
+    using Out = BF16;
+    const auto* c = static_cast<const Out*>(p.addend);
+    using Traits = epilogue::EpilogueElementTraits<Out>;
+    constexpr unsigned kPairAlignment = sizeof(uint32_t);
+    const auto addresses = reinterpret_cast<uintptr_t>(p.out) | reinterpret_cast<uintptr_t>(c);
+    if (addresses % kPairAlignment == 0 && p.pitch_d % 2 == 0) {
         #pragma unroll
-        for(int r = 0;r < 8;++r) {
-            const int m = m0 + 16 * t + i + (r / 2 % 2) * 8, n = n0 + j + (r / 4) * 8 + r % 2;
-            if(m < p.m) {
-                float sum = acc[t][r];
-                if(p.addend) sum += float(static_cast<const Out*>(p.addend)[m * p.pitch_c + n]);
-                static_cast<Out*>(p.out)[m * p.pitch_d + n] = Out(sum);
+        for (int col_pair = 0; col_pair < 2; ++col_pair) {
+            const int n = col + col_pair * 8;
+            const uint32_t pair = *reinterpret_cast<const uint32_t*>(c + n);
+            const float bias_low = __uint_as_float(pair << 16);
+            const float bias_high = __uint_as_float(pair & 0xffff0000u);
+            #pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+                #pragma unroll
+                for (int row_half = 0; row_half < 2; ++row_half) {
+                    const int m = row + t * 16 + row_half * 8;
+                    const int i = col_pair * 4 + row_half * 2;
+                    if (m < p.m) {
+                        auto* dst = static_cast<Out*>(p.out) + int64_t(m) * p.pitch_d + n;
+                        *reinterpret_cast<uint32_t*>(dst) =
+                            Traits::cvt_pack(accum[t][i + 1] + bias_high, accum[t][i] + bias_low);
+                    }
+                }
             }
         }
+        return;
+    }
+    store_tiles<BF16, true, Tiles>(p, row, col, accum);
+}
+
+// Each warp group contributes a contiguous K range. Only the first group writes Bias and D.
+template <int Columns, int Partitions, bool GroupBarrier, int Reuse = 2>
+__device__ void aiu_mixed_bias_split_k(BlockArgs p) {
+    constexpr int kMmaRows = 16, kMmaColumns = 16, kWarpThreads = 32;
+    constexpr int kPanelK = 128, kPackedK = kPanelK / 2, kStages = 2;
+    constexpr int kWarpsPerPartition = Columns / kMmaColumns;
+    constexpr int kThreadsPerPartition = kWarpsPerPartition * kWarpThreads;
+    constexpr int kAccumulatorElements = 8;
+    __shared__ __align__(128) uint8_t a[Partitions][kStages][kMmaRows * Reuse][kPanelK];
+    __shared__ __align__(128) uint8_t b[Partitions][kStages][Columns][kPackedK];
+    using Partials = float[Partitions - 1][Reuse][kAccumulatorElements][kThreadsPerPartition];
+    using Scratch = std::conditional_t<Partitions == 3, float, Partials>;
+    __shared__ Scratch reduction;
+    // After the CTA finishes reading its input panels, their TSM can hold the
+    // three K partitions' reduction workspace.
+    auto& partial = *reinterpret_cast<Partials*>(Partitions == 3 ? static_cast<void*>(a) : static_cast<void*>(&reduction));
+    const int partition = threadIdx.x / kThreadsPerPartition;
+    const int worker = threadIdx.x % kThreadsPerPartition;
+    const int warp = worker / kWarpThreads, lane = worker % kWarpThreads;
+    const int m0 = blockIdx.y * kMmaRows * Reuse, n0 = blockIdx.x * Columns;
+    const int i = lane / 4, j = warp * kMmaColumns + 2 * (lane % 4);
+    constexpr bool kMaskColumns = Columns % (2 * kMmaColumns) != 0;
+    const bool has_output = !kMaskColumns || n0 + warp * kMmaColumns < p.n;
+    auto run_range = [&](int first, int last, bool participates, auto scale_check,
+                         float (&acc)[Reuse][kAccumulatorElements]) {
+        auto issue = [&](int group) {
+            const int stage = group % kStages;
+            if (warp == 0)
+                panel_to_tsm<kMmaRows * Reuse, kPanelK>(
+                    &a[partition][stage][0][0], p.a, p.m, p.pitch_a, m0, group * kPanelK);
+            if (warp == kWarpsPerPartition - 1)
+                panel_to_tsm<Columns, kPackedK>(
+                    &b[partition][stage][0][0], p.b, p.n, p.pitch_b, n0, group * kPackedK);
+            asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+        };
+        uint32_t unsafe = 0;
+        if (participates) issue(first);
+        for (int g = first; g < last; ++g) {
+            asm volatile("ppu.cp.async.wait_all;" ::: "memory");
+            if constexpr (GroupBarrier) {
+                constexpr int kFirstPartitionBarrier = 3;
+                __ppu_barrier_sync(kFirstPartitionBarrier + partition, kThreadsPerPartition, 0);
+            } else {
+                __syncthreads();
+            }
+            if (!participates) continue;
+            if (g + 1 < last) issue(g + 1);
+            if (!has_output) continue;
+            const auto& ar = a[partition][g % kStages];
+            const auto& br = b[partition][g % kStages];
+            uint32_t bs[4];
+            mixed_split_k_column_scales(p.sb, n0 + j, g, bs);
+            uint32_t as[Reuse][2];
+            #pragma unroll
+            for (int tile = 0; tile < Reuse; ++tile) {
+                as[tile][0] = scale_word(p.sa, min(m0 + kMmaRows * tile + i, p.m - 1), g);
+                as[tile][1] = scale_word(p.sa, min(m0 + kMmaRows * tile + i + 8, p.m - 1), g);
+            }
+            if constexpr (decltype(scale_check)::value) {
+                #pragma unroll
+                for (int column = 0; column < 4; ++column)
+                    unsafe |= !mixed_split_k_scales_are_safe(bs[column]);
+                #pragma unroll
+                for (int tile = 0; tile < Reuse; ++tile)
+                    unsafe |= !mixed_split_k_scales_are_safe(as[tile][0]) || !mixed_split_k_scales_are_safe(as[tile][1]);
+            }
+            #pragma unroll
+            for (int part = 0; part < 4; ++part) {
+                const int k = part * 32 + 4 * (lane % 4), rB = kMmaColumns * warp + i;
+                const uint32_t b0 = aligned_fragment<true>(br[rB], k);
+                const uint32_t b1 = aligned_fragment<true>(br[rB], k + 16);
+                const uint32_t b2 = aligned_fragment<true>(br[rB + 8], k);
+                const uint32_t b3 = aligned_fragment<true>(br[rB + 8], k + 16);
+                #pragma unroll
+                for (int t = 0; t < Reuse; ++t) {
+                    const uint32_t as0 = as[t][0], as1 = as[t][1];
+                    float v[kAccumulatorElements];
+                    cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                        aligned_fragment<false>(ar[kMmaRows * t + i], k), aligned_fragment<false>(ar[kMmaRows * t + i + 8], k),
+                        aligned_fragment<false>(ar[kMmaRows * t + i], k + 16), aligned_fragment<false>(ar[kMmaRows * t + i + 8], k + 16),
+                        b0, b1, b2, b3,
+                        0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
+                    #pragma unroll
+                    for (int r = 0; r < kAccumulatorElements; ++r) {
+                        const uint32_t a_scale = (r / 2) % 2 ? as1 : as0;
+                        const uint32_t b_scale = bs[(r / 4) * 2 + r % 2];
+                        if constexpr (decltype(scale_check)::value) {
+                            const int shift = part * 8;
+                            const auto decode = [shift](uint32_t value) {
+                                constexpr uint32_t kExponentByte = 0xffu;
+                                constexpr int kFloatExponentOffset = 23;
+                                return __uint_as_float(((value >> shift) & kExponentByte) << kFloatExponentOffset);
+                            };
+                            // Use the normal UE8M0 representation. A CTA with an
+                            // out-of-range scale discards these partial sums.
+                            acc[t][r] += (v[r] * decode(a_scale)) * decode(b_scale);
+                        } else {
+                            acc[t][r] += (v[r] * exponent_scale(a_scale, part)) * exponent_scale(b_scale, part);
+                        }
+                    }
+                }
+            }
+        }
+        return unsafe;
+    };
+    const int panels = p.k / kPanelK;
+    const int first = (kMaskColumns || Partitions == 3) ? panels * partition / Partitions : partition * (panels / Partitions);
+    const int last = (kMaskColumns || Partitions == 3) ? panels * (partition + 1) / Partitions : first + panels / Partitions;
+    float acc[Reuse][kAccumulatorElements] = {};
+    if (__syncthreads_or(run_range(first, last, true, std::true_type{}, acc))) {
+        // Replay the original K order when an exponent can invalidate reassociation.
+        #pragma unroll
+        for (int tile = 0; tile < Reuse; ++tile) {
+            #pragma unroll
+            for (int element = 0; element < kAccumulatorElements; ++element)
+                acc[tile][element] = 0.0f;
+        }
+        run_range(0, p.k / kPanelK, partition == 0, std::false_type{}, acc);
+        if (partition == 0 && has_output) store_mixed_split_k_bias<Reuse>(p, m0 + i, n0 + j, acc);
+        return;
+    }
+    if (partition != 0) {
+        #pragma unroll
+        for (int tile = 0; tile < Reuse; ++tile) {
+            #pragma unroll
+            for (int element = 0; element < kAccumulatorElements; ++element)
+                partial[partition - 1][tile][element][worker] = acc[tile][element];
+        }
+    }
+    __syncthreads();
+    if (partition == 0 && has_output) {
+        #pragma unroll
+        for (int split = 0; split < Partitions - 1; ++split) {
+            #pragma unroll
+            for (int tile = 0; tile < Reuse; ++tile) {
+                #pragma unroll
+                for (int element = 0; element < kAccumulatorElements; ++element)
+                    acc[tile][element] += partial[split][tile][element][worker];
+            }
+        }
+        store_mixed_split_k_bias<Reuse>(p, m0 + i, n0 + j, acc);
+    }
+}
+
+// Assign disjoint K ranges to warp groups. Only the first group adds Bias.
+template <int Columns, int Partitions>
+__device__ void aiu_fp4_bias_split_k(BlockArgs p) {
+    constexpr int kMmaRows = 16, kWarpThreads = 32, kKTile = 128;
+    constexpr int kRowWarps = 2, kPackedK = kKTile / 2, Reuse = 1;
+    constexpr int kColumnWarps = Columns / kMmaRows;
+    constexpr int kPartitionThreads = kRowWarps * kColumnWarps * kWarpThreads;
+    __shared__ __align__(128) uint8_t a[Partitions][2][kMmaRows * kRowWarps][kPackedK];
+    __shared__ __align__(128) uint8_t b[Partitions][2][Columns][kPackedK];
+    __shared__ float partial[Partitions - 1][8][kPartitionThreads];
+    const int partition = threadIdx.x / kPartitionThreads;
+    const int thread = threadIdx.x % kPartitionThreads;
+    const int warp = thread / kWarpThreads, lane = thread % kWarpThreads;
+    const int column_warp = warp % kColumnWarps;
+    const int m0 = warp / kColumnWarps * kMmaRows, n0 = blockIdx.x * Columns;
+    const int i = lane / 4, j = column_warp * kMmaRows + 2 * (lane % 4);
+    auto issue = [&](int group) {
+        const int stage = group % 2, offset = group * kPackedK;
+        if (warp == 0)
+            panel_to_tsm<kMmaRows * kRowWarps, kPackedK>(&a[partition][stage][0][0], p.a, p.m, p.pitch_a, 0, offset);
+        if (warp == 1)
+            panel_to_tsm<Columns, kPackedK>(&b[partition][stage][0][0], p.b, p.n, p.pitch_b, n0, offset);
+        asm volatile("ppu.cp.async.commit_group;" ::: "memory");
+    };
+
+    const SafeScaleRange<true> safe_range(p.k);
+    const int groups = p.k / kKTile;
+    auto compute = [&](int first, int last, bool active, float (&acc)[Reuse][8]) {
+        bool unsafe_partition = false;
+        if (active) issue(first);
+        for (int g = first; g < last; ++g) {
+            asm volatile("ppu.cp.async.wait_all;" ::: "memory");
+            __syncthreads();
+            if (!active) continue;
+            if (g + 1 < last) issue(g + 1);
+            const auto* ar = a[partition][g % 2] + m0;
+            const auto& br = b[partition][g % 2];
+            const int rB = column_warp * kMmaRows + i;
+            const uint32_t sb0 = scale_word(p.sb, n0 + rB, g), sb1 = scale_word(p.sb, n0 + rB + 8, g);
+            // Match the established FP4 safe range. Outside it, compute the
+            // K32 fragments with FP8 decode so overflow, underflow and UE8M0
+            // exceptional codes have the same behavior as the original kernel.
+            uint32_t a_scales0[Reuse], a_scales1[Reuse];
+            #pragma unroll
+            for (int t = 0; t < Reuse; ++t) {
+                a_scales0[t] = scale_word(p.sa, min(m0 + 16 * t + i, p.m - 1), g);
+                a_scales1[t] = scale_word(p.sa, min(m0 + 16 * t + i + 8, p.m - 1), g);
+            }
+            bool unsafe = false;
+            #pragma unroll
+            for (int code = 0; code < 4; ++code) {
+                unsafe |= !safe_range.contains((sb0 >> (8 * code)) & 255u) ||
+                          !safe_range.contains((sb1 >> (8 * code)) & 255u);
+            }
+            #pragma unroll
+            for (int t = 0; t < Reuse; ++t) {
+                const uint32_t sa0 = a_scales0[t];
+                const uint32_t sa1 = a_scales1[t];
+                #pragma unroll
+                for (int code = 0; code < 4; ++code) {
+                    unsafe |= !safe_range.contains((sa0 >> (8 * code)) & 255u) ||
+                              !safe_range.contains((sa1 >> (8 * code)) & 255u);
+                }
+            }
+            unsafe_partition |= unsafe;
+            if (__any_sync(0xffffffffu, unsafe)) {
+                const uint32_t bs[4] = {scale_word(p.sb, n0 + j, g), scale_word(p.sb, n0 + j + 1, g),
+                                      scale_word(p.sb, n0 + j + 8, g), scale_word(p.sb, n0 + j + 9, g)};
+                #pragma unroll
+                for (int part = 0; part < 4; ++part) {
+                    const int k = part * 32 + 4 * (lane % 4);
+                    #pragma unroll
+                    for (int t = 0; t < Reuse; ++t) {
+                        const uint32_t as0 = a_scales0[t];
+                        const uint32_t as1 = a_scales1[t];
+                        float v[8];
+                        cute::PPU0015_16x16x32_F32E4M3E4M3F32_TN::fma(
+                            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                            aligned_fragment<true>(ar[16 * t + i], k), aligned_fragment<true>(ar[16 * t + i + 8], k),
+                            aligned_fragment<true>(ar[16 * t + i], k + 16), aligned_fragment<true>(ar[16 * t + i + 8], k + 16),
+                            aligned_fragment<true>(br[rB], k), aligned_fragment<true>(br[rB], k + 16),
+                            aligned_fragment<true>(br[rB + 8], k), aligned_fragment<true>(br[rB + 8], k + 16),
+                            0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
+                        #pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            acc[t][r] += (v[r] * exponent_scale((r / 2 % 2) ? as1 : as0, part)) *
+                                       exponent_scale(bs[(r / 4) * 2 + r % 2], part);
+                    }
+                }
+                continue;
+            }
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int byte = half * 32 + 4 * (lane % 4);
+                const uint32_t bs = ((sb0 >> (16 * half)) & 0xffffu) | ((sb1 >> (16 * half)) << 16);
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(br[rB] + byte);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(br[rB] + byte + 16);
+                const uint32_t b2 = *reinterpret_cast<const uint32_t*>(br[rB + 8] + byte);
+                const uint32_t b3 = *reinterpret_cast<const uint32_t*>(br[rB + 8] + byte + 16);
+                #pragma unroll
+                for (int t = 0; t < Reuse; ++t) {
+                    const uint32_t sa0 = a_scales0[t];
+                    const uint32_t sa1 = a_scales1[t];
+                    const uint32_t as = ((sa0 >> (16 * half)) & 0xffffu) | ((sa1 >> (16 * half)) << 16);
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i] + byte);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i + 8] + byte);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i] + byte + 16);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(ar[16 * t + i + 8] + byte + 16);
+                    accumulate_fp4_fragment(acc[t], a0, a1, a2, a3, b0, b1, b2, b3, as, bs);
+                }
+            }
+        }
+        return unsafe_partition;
+    };
+    const int first = groups / Partitions * partition;
+    float acc[Reuse][8] = {};
+    if (__syncthreads_or(compute(first, first + groups / Partitions, true, acc))) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[0][i] = 0.f;
+        compute(0, groups, partition == 0, acc);
+        if (partition == 0) store_tiles<BF16, true>(p, m0 + i, n0 + j, acc);
+        return;
+    }
+    if (partition != 0) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) partial[partition - 1][i][thread] = acc[0][i];
+    }
+    __syncthreads();
+    if (partition == 0) {
+        #pragma unroll
+        for (int part = 0; part < Partitions - 1; ++part) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[0][i] += partial[part][i][thread];
+        }
+        store_tiles<BF16, true>(p, m0 + i, n0 + j, acc);
     }
 }
 
@@ -526,7 +980,7 @@ __device__ void striped_gemv(BlockArgs p) {
 }
 
 // Each warp covers K128 chunks of the same 16 output columns. Only one
-// MMA row is live. A lane carries
+// MMA row is live. FP4 masks each K32 half separately. A lane carries
 // exponent pairs for B rows lane/4 and lane/4+8.
 // Reduces the K dimension across warps for 16 columns of a single output row.
 // The descriptor `p` supplies the quantized operands, scales, optional addend
@@ -540,6 +994,7 @@ __device__ void single_row_gemm(BlockArgs p) {
         }
     }
     constexpr int warps = 4;
+    const SafeScaleRange<true> fp4_range(p.k);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int n0 = blockIdx.x * 16, row_b = n0 + lane / 4;
     const auto b0 = p.b + row_b * p.pitch_b;
@@ -551,6 +1006,29 @@ __device__ void single_row_gemm(BlockArgs p) {
         const auto a = p.a + ka / (A4 ? 2 : 1);
         const auto x = b0 + kb * (B4 ? 64 : 128), y = b1 + kb * (B4 ? 64 : 128);
         const uint32_t sa = General ? 0 : scale_word(p.sa, 0, kb);
+        if constexpr (A4 && B4 && !General) {
+            const uint32_t sb0 = scale_word(p.sb, row_b, kb), sb1 = scale_word(p.sb, row_b + 8, kb);
+            bool unsafe = false;
+            #pragma unroll
+            for (int j = 0;j < 4;++j)
+                unsafe |= !fp4_range.contains((sa >> (8 * j)) & 255) || !fp4_range.contains((sb0 >> (8 * j)) & 255) ||
+                          !fp4_range.contains((sb1 >> (8 * j)) & 255);
+            if (!__any_sync(0xffffffff, unsafe)) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int k = h * 32 + (lane % 4) * 4;
+                    const uint32_t aa = *reinterpret_cast<const uint32_t*>(a + k);
+                    const uint32_t ab = *reinterpret_cast<const uint32_t*>(a + k + 16);
+                    const uint32_t ae = (sa >> (16 * h)) & 0xffff;
+                    const uint32_t be = ((sb0 >> (16 * h)) & 0xffff) | ((sb1 >> (16 * h)) << 16);
+                    accumulate_fp4_fragment(accum, aa, aa, ab, ab,
+                        *reinterpret_cast<const uint32_t*>(x + k), *reinterpret_cast<const uint32_t*>(x + k + 16),
+                        *reinterpret_cast<const uint32_t*>(y + k), *reinterpret_cast<const uint32_t*>(y + k + 16),
+                        ae | (ae << 16), be);
+                }
+                continue;
+            }
+        }
         uint32_t sb[4];
         if constexpr (!General) {
             #pragma unroll
@@ -587,23 +1065,29 @@ __device__ void single_row_gemm(BlockArgs p) {
         static_cast<Out*>(p.out)[n0 + i] = Out(sum);
     }
 }
-// Stage a 64x128 E4M3 tile using 16 bytes per load.
+// Stage a 64x128 logical tile using 16 E4M3 or 8 E2M1 bytes per load.
 // Four padding words disperse the row accesses of an MMA over shared banks.
 using Words4 = cutlass::AlignedArray<uint32_t, 4, 16>;
+using Words2 = cutlass::AlignedArray<uint32_t, 2, 8>;
 // Loads a 64-row K128 panel from `data` into shared buffer `tile`, zero-filling
 // past `rows`. `pitch` is the source byte stride, `first` is the starting row,
 // and `k0` is the starting offset in logical elements.
 template <bool FP4>
 __device__ void stage_tile(const uint8_t* data, int64_t pitch, int first, int rows,
                            int64_t k0, uint32_t (&tile)[64][36]) {
-    static_assert(!FP4);
     #pragma unroll
     for (int s = threadIdx.x; s < 64 * 8; s += 128) {
         const int r = s / 8, chunk = s % 8;
         Words4 expanded{};
         if (first + r < rows) {
-            const auto ptr = data + (first + r) * pitch + k0 + chunk * 16;
-            expanded = *reinterpret_cast<const Words4*>(ptr);
+            const auto ptr = data + (first + r) * pitch + (k0 + chunk * 16) / (FP4 ? 2 : 1);
+            if constexpr (FP4) {
+                const auto raw = *reinterpret_cast<const Words2*>(ptr);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) expanded[i] = unpack_e2m1(raw[i / 2] >> (16 * (i % 2)));
+            } else {
+                expanded = *reinterpret_cast<const Words4*>(ptr);
+            }
         }
         *reinterpret_cast<Words4*>(&tile[r][chunk * 4]) = expanded;
     }
