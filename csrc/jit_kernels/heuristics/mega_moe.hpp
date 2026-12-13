@@ -202,14 +202,15 @@ static int select_l1_copy_blocks(
     int best_ncb = 3;
     int64_t best_cost = INT64_MAX;
     // Visit the existing candidates first; NCB2 must strictly reduce cost.
-    for (const int ncb : {3, 4, 6, 2}) {
+    for (const int ncb : {3, 4, kMaxDefaultCopyBlocks, 2}) {
         if (ncb >= config.num_sms) continue;
         const int64_t copy = ceil_div<int64_t>(copy_tasks, ncb) * copy_cost;
         const int64_t compute = ceil_div<int64_t>(
             copy_tasks * ceil_div(n, config.block_n), cta_slots - ncb) * gemm_cost;
         const bool low_headroom = copy * 3 > compute * 2;
         // For Qwen3.8 (H8192/I2048), keep NCB6 when NCB3 has insufficient supply headroom.
-        if (n == 4096 && k == 4096 && config.num_sms > 6 && ncb == 3 && low_headroom) return 6;
+        if (n == 4096 && k == 4096 && config.num_sms > kMaxDefaultCopyBlocks && ncb == 3 && low_headroom)
+            return kMaxDefaultCopyBlocks;
         // Two copy CTAs need headroom for unmodeled peer-load and publication latency.
         if (ncb == 2 && low_headroom) continue;
 
@@ -221,8 +222,40 @@ static int select_l1_copy_blocks(
     return best_ncb;
 }
 
+// Retune complete waves of the default BN256/BK64 tile within the measured packed-K range.
+static MegaMoEL1Config tune_full_waves(
+    int n, int k, int groups, int expected_m, MegaMoEL1Config base) {
+    const int bm = base.block_m;
+    if (base.block_n != 256 || base.block_k != 64 || n % base.block_n != 0 ||
+        k < 2048 || k > 3072 || k % 512 != 0 || expected_m > bm ||
+        groups <= kMaxDefaultCopyBlocks || groups >= base.num_sms)
+        return base;
+
+    // Uniform top-k routing has a standard deviation bounded by sqrt(expected_m).
+    const int spare = bm - expected_m;
+    const bool near_limit = spare * spare < 4 * expected_m;
+    if (near_limit && bm != 128) return base;
+
+    // Use eight compute warps. Keep three stages for BM64 to preserve residency.
+    auto tile = base;
+    tile.warp_n = tile.block_n * (bm / tile.warp_m) / 8;
+    tile.num_stages = bm == 64 ? 3 : 4;
+    tile.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        tile.num_stages, bm, tile.block_n, tile.warp_m, tile.warp_n, tile.block_k, n, false, false));
+
+    const int64_t tasks = int64_t(groups) * (n / tile.block_n);
+    const int grid = tile.num_sms * (deep_gemm_fp4_common::kPpuSmemCapacity / tile.smem_size);
+    if (grid == 0 || tasks <= grid || tasks % grid != 0 || (tasks / grid) * groups > grid) return base;
+
+    tile.copy_blocks = near_limit ? kMaxDefaultCopyBlocks : groups;
+    if (near_limit) tile.k_tiles_per_flag /= 2;
+    else if (bm < 128) tile.k_tiles_per_flag = k / tile.block_k;
+    return tile;
+}
+
 static MegaMoEL1Config get_l1_config(
-    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m,
+    bool split_sync) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 32));
@@ -242,7 +275,13 @@ static MegaMoEL1Config get_l1_config(
         }
     }
     const int k_tiles_per_flag = aligned_copy_ktpf(k, config.block_k);
-    return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
+    const int copy_blocks = select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag);
+    MegaMoEL1Config l1{config, copy_blocks, k_tiles_per_flag};
+    if (!split_sync && !record) {
+        l1 = tune_full_waves(n, k, num_experts_per_rank, expected_m, l1);
+        DG_HOST_ASSERT(fused_tile_fits(l1, num_ranks, num_experts_per_rank));
+    }
+    return l1;
 }
 
 static MegaMoEL2Config get_l2_config(
@@ -267,11 +306,11 @@ static MegaMoEL2Config get_l2_config(
 
 static MegaMoEConfig get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
-    int hidden, int intermediate_hidden, int expected_m, int num_sms) {
+    int hidden, int intermediate_hidden, int expected_m, int num_sms, bool split_sync) {
     return {
         get_l1_config(expected_m * num_experts_per_rank,
             intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
-            num_sms, num_ranks, expected_m),
+            num_sms, num_ranks, expected_m, split_sync),
         get_l2_config(num_ranks * num_max_tokens_per_rank, expected_m,
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms)
